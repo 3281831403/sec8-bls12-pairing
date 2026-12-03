@@ -19,7 +19,9 @@ _GX = 2232268
 _GY = 2074866
 _G = (_GX, _GY)
 _X_HEX = 2 * ((_P.bit_length() + 7) // 8)
-_POINT_TEXT = re.compile(r"^bls1 (02|03)([0-9a-f]{1,%d})\Z" % _X_HEX)
+_POINT_TEXT = re.compile(r"^bls1 (02|03)([0-9a-f]{%d})\Z" % _X_HEX)
+# Reduced Tate pairing final exponent: (p^2 - 1) / r (embedding degree two).
+_FINAL_EXP = (_P * _P - 1) // _R
 _MAX_DST = 64
 _MAX_MESSAGE = 256
 _MAX_SIGNERS = 16
@@ -212,7 +214,9 @@ def _miller(point, target):
 
 def _pairing(left, right):
     value = _miller(left, _distort(right))
-    return value
+    # Final exponentiation turns the raw Miller evaluation into the reduced
+    # Tate pairing, which is bilinear and takes values in the r-th roots.
+    return _f2_pow(value, _FINAL_EXP)
 
 
 # --- public API -------------------------------------------------------------
@@ -267,16 +271,23 @@ def hash_to_curve(message, dst):
     dst = _check_dst(dst)
     for counter in range(256):
         digest = hashlib.sha256(
-            b"bls-h2c|" + message + bytes([counter])
+            b"bls-h2c|" + dst + b"|" + message + bytes([counter])
         ).digest()
         x = int.from_bytes(digest, "big") % _P
         square = (x * x * x + x) % _P
         y = pow(square, (_P + 1) // 4, _P)
-        point = (x, y)
+        # p == 3 (mod 4): the exponentiation yields a root only when ``square``
+        # is a quadratic residue; otherwise the candidate x has no sqrt and the
+        # counter advances.
+        if y * y % _P != square:
+            continue
+        # Try-and-increment produced a curve point; clear the cofactor so the
+        # result lands in the prime order subgroup of size _R.
+        point = _g1_mul(_COFACTOR, (x, y))
         if point is None:
             continue
         if _g1_mul(_R, point) is not None:
-            raise ValueError("invalid point")
+            continue
         return point
     raise ValueError("invalid message")
 
@@ -309,6 +320,8 @@ def add_signature(state, message, public_key, signature):
     signature = _check_signature(signature)
     if public_key in state["seen"]:
         raise ValueError("duplicate signer")
+    if any(pair["message"] == message for pair in state["pairs"]):
+        raise ValueError("duplicate message")
     if _pairing(signature, _G) != _pairing(hash_to_curve(message, state["domain"]), public_key):
         raise ValueError("invalid signature")
     added = dict(state)
@@ -356,12 +369,19 @@ def verify_aggregate(pairs, aggregate, dst):
         public_key = _check_public_key(public_key)
         message = _check_message(message)
         signature = _check_signature(signature)
-        if message in seen_messages:
+        if message in seen_messages or public_key in seen_keys:
             raise ValueError("invalid batch")
         seen_keys.append(public_key)
         seen_messages.append(message)
-        product = _f2_mul(product, _pairing(hash_to_curve(message, dst), public_key))
-    return _pairing(aggregate, aggregate) == product
+        expected = _pairing(hash_to_curve(message, dst), public_key)
+        # Every individual signature must authenticate its own message/key;
+        # otherwise a substituted signature would be masked by the aggregate.
+        if _pairing(signature, _G) != expected:
+            return False
+        product = _f2_mul(product, expected)
+    # The aggregate signature is the sum of the individual signatures, so the
+    # verification equation is e(aggregate, G) == product e(H(m_i), pk_i).
+    return _pairing(aggregate, _G) == product
 
 
 def encode_signature(point):
@@ -369,7 +389,7 @@ def encode_signature(point):
     _check_signature(point)
     x, y = point
     prefix = "02" if y % 2 == 0 else "03"
-    return "bls1 %s%x" % (prefix, x)
+    return "bls1 %s%0*x" % (prefix, _X_HEX, x)
 
 
 def decode_signature(text):
@@ -386,6 +406,10 @@ def decode_signature(text):
     y = pow(square, (_P + 1) // 4, _P)
     if y * y % _P != square:
         raise ValueError("invalid signature")
+    # The marker records the parity of the canonical y coordinate; pick the
+    # matching square root so encoding then decoding restores the exact point.
+    if y % 2 != int(match.group(1)) % 2:
+        y = (-y) % _P
     point = (x, y)
     _check_signature(point)
     return point
